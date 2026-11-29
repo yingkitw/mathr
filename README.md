@@ -556,6 +556,28 @@ let sol = mathr::solver::newton_system(system, &[0.0, 0.0], SolveOptions::defaul
 | `bigdecimal` | Arbitrary-precision decimal backend for `bigdec` |
 | `approx` (dev) | Float comparison in tests |
 
+## Validation
+
+The default test suite (`cargo test`) includes unit tests, integration smoke tests, and doc-sync checks. For **formal-methods-style invariants** (serialize round-trip, canonicalization laws, symbolic vs automatic vs numerical derivatives, exact rational field axioms, Lean term structure on pipeline outputs):
+
+```bash
+cargo test --test formal_validation
+```
+
+Lean export terms can be structurally checked in library code via `mathr::lean::validate_lean_term`.
+
+**Lean 4 + Mathlib compile check** (optional, not in default CI):
+
+```bash
+./scripts/validate_lean4.sh
+```
+
+This generates `lean-validation/MathrLeanValidation/Auto.lean` from the golden export corpus (plus symbolic pipeline samples), then runs `lake build` in `lean-validation/`. First run downloads Mathlib via `lake update` and `lake exe cache get` (several GB disk; use `elan` + Lean 4.36).
+
+```bash
+MATHR_LEAN4_VALIDATE=1 cargo test --test lean4_compile -- --ignored
+```
+
 ## License
 
 Apache-2.0

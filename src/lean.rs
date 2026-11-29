@@ -55,6 +55,56 @@ pub fn to_lean_doc(e: &Expr) -> Result<String> {
     ))
 }
 
+/// Expression inputs used as the Lean compile-validation golden set
+/// (`validate_lean_term` + optional Mathlib `lake build`).
+pub const LEAN_GOLDEN_SOURCES: &[&str] = &[
+    "x - y - z",
+    "x - (y - z)",
+    "x/y/z",
+    "x/(y + z)",
+    "x/(y*z)",
+    "(x + y)^2",
+    "(x + y)*(x - y)",
+    "2^3^2",
+    "sin(cos(ln(x)))",
+    "min(x)",
+    "max(1, 2, 3, 4)",
+    "x/0",
+    "i + x",
+    "10000000000000000",
+    "0.00001",
+    "-2.5",
+    "x*y + y*x",
+    "sin(x)^2",
+    "1/(x - 1)",
+    "-(x*y)",
+    "((x + 1)*(x + 2))/((x + 3)*(x + 4))",
+];
+
+/// Emit a single Lean file that declares every source as a `noncomputable def`
+/// in `MathrValidation`, for batch compilation against Mathlib.
+pub fn to_lean_validation_module(sources: &[&str]) -> Result<String> {
+    use crate::parser::Parser;
+
+    let mut out = String::from("import Mathlib\n\nnamespace MathrValidation\n\n");
+    for (i, src) in sources.iter().enumerate() {
+        let e = Parser::parse(src)?;
+        let term = emit(&e)?;
+        let vars = e.variables();
+        let binders = if vars.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} : ℝ)", vars.join(" "))
+        };
+        out.push_str(&format!("/-- mathr: `{src}` -/\n"));
+        out.push_str(&format!(
+            "noncomputable def corpus_{i:02}{binders} : ℝ :=\n  {term}\n\n"
+        ));
+    }
+    out.push_str("end MathrValidation\n");
+    Ok(out)
+}
+
 fn emit(e: &Expr) -> Result<String> {
     match e {
         Expr::Num(n) => {
@@ -154,6 +204,69 @@ fn emit_func(name: &str, args: &[Expr]) -> Result<String> {
     }
     out.push(')');
     Ok(out)
+}
+
+/// Structural invariants every exported Lean term must satisfy. Used as a
+/// **compile proxy** when the Lean toolchain (and Mathlib) are absent — the
+/// same checks run in CI; with Mathlib installed, batch-compile generated
+/// `to_lean_doc` files for a stronger guarantee.
+pub fn validate_lean_term(term: &str) -> Result<()> {
+    let mut depth: i32 = 0;
+    for c in term.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(MathError::InvalidArgument(format!(
+                        "unbalanced ')' in Lean term: {term}"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(MathError::InvalidArgument(format!(
+            "unbalanced '(' in Lean term: {term}"
+        )));
+    }
+    if term.contains("NaN") {
+        return Err(MathError::InvalidArgument(format!(
+            "NaN leaked into Lean term: {term}"
+        )));
+    }
+    if term.contains("inf") {
+        return Err(MathError::InvalidArgument(format!(
+            "inf leaked into Lean term: {term}"
+        )));
+    }
+    let bytes = term.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let numeral_start = bytes[i].is_ascii_digit()
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_digit()
+                    || bytes[i - 1] == b'.'
+                    || bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'));
+        if numeral_start {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let tail = &term[j..];
+            if !(tail.starts_with(" : ℝ)") || tail.starts_with(" : ℕ)")) {
+                return Err(MathError::InvalidArgument(format!(
+                    "unascribed numeral in Lean term: {term}"
+                )));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -307,55 +420,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn validation_module_contains_golden_count() {
+        let m = to_lean_validation_module(LEAN_GOLDEN_SOURCES).unwrap();
+        assert_eq!(m.matches("noncomputable def corpus_").count(), LEAN_GOLDEN_SOURCES.len());
+    }
+
     // ---- Extended capability validation ----------------------------------
 
-    /// Structural invariants every exported Lean term must satisfy
-    /// (Lean isn't installed in CI, so this is the compile-proxy check).
     fn assert_wellformed(term: &str) {
-        // balanced parentheses, never negative depth
-        let mut depth: i32 = 0;
-        for c in term.chars() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    assert!(depth >= 0, "unbalanced ')' in {term}");
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(depth, 0, "unbalanced '(' in {term}");
-        // ℝ has no NaN/inf and Lean idents can't start with a digit
-        assert!(!term.contains("NaN"), "NaN leaked into {term}");
-        assert!(!term.contains("inf"), "inf leaked into {term}");
-        // every numeral must be type-ascribed (bare numerals default to ℕ);
-        // ℕ ascriptions are only legal as pow exponents, ℝ everywhere else
-        let bytes = term.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            // numeral only where an expression can start: after '(', ' ', '-'
-            // — a digit after an ident char (e.g. `bessel_j0`) is a name, not a numeral
-            let numeral_start = bytes[i].is_ascii_digit()
-                && (i == 0
-                    || !(bytes[i - 1].is_ascii_digit()
-                        || bytes[i - 1] == b'.'
-                        || bytes[i - 1].is_ascii_alphanumeric()
-                        || bytes[i - 1] == b'_'));
-            if numeral_start {
-                let mut j = i;
-                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
-                    j += 1;
-                }
-                let tail = &term[j..];
-                assert!(
-                    tail.starts_with(" : ℝ)") || tail.starts_with(" : ℕ)"),
-                    "unascribed numeral in {term}"
-                );
-                i = j;
-            } else {
-                i += 1;
-            }
-        }
+        validate_lean_term(term).unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Golden input→output pairs; the workhorse capability table.

@@ -156,7 +156,9 @@ pub mod prelude {
     pub use crate::interval::{Interval, eval_interval};
     pub use crate::bigdec::{eval_decimal, BigDecimal};
     pub use crate::limit::{limit, LimitValue};
-    pub use crate::lean::{to_lean, to_lean_doc};
+    pub use crate::lean::{
+        to_lean, to_lean_doc, to_lean_validation_module, validate_lean_term, LEAN_GOLDEN_SOURCES,
+    };
     pub use crate::poly::expand;
     pub use crate::apart::apart;
     pub use crate::curvefit::{curve_fit, LmFit, LmOptions};

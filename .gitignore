@@ -23,3 +23,9 @@ MEMORY.md
 
 # Plot output
 *.png
+
+# Lean 4 Mathlib validation (generated)
+lean-validation/.lake/
+lean-validation/lake-packages/
+lean-validation/build/
+lean-validation/MathrLeanValidation/Auto.lean
